@@ -1,0 +1,1316 @@
+--- a/src/browserdialog.cpp
++++ b/src/browserdialog.cpp
+@@ -18,6 +18,7 @@
+ */
+ 
+ #include "browserdialog.h"
++#include <devweb.hpp>
+ 
+ #include "browserview.h"
+ #include "messagedialog.h"
+@@ -44,6 +45,7 @@
+     : QDialog(parent), ui(new Ui::BrowserDialog),
+       m_AccessManager(new QNetworkAccessManager(this))
+ {
++  ensureDevelopmentWebProfile();
+   ui->setupUi(this);
+ 
+   m_AccessManager->setCookieJar(new PersistentCookieJar(QDir::fromNativeSeparators(
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -1,6 +1,26 @@
+ cmake_minimum_required(VERSION 3.16)
+ 
+ add_executable(organizer)
++set(MO2_RUST_INDEX_DIR "" CACHE PATH "MO2Index 0.5 package root (Windows x64)")
++option(MO2_RUST_INCREMENTAL_VFS "Use the experimental incremental USVFS adapter" ON)
++if(MO2_RUST_INCREMENTAL_VFS)
++    if(NOT MO2_RUST_INDEX_DIR)
++        message(FATAL_ERROR "MO2_RUST_INCREMENTAL_VFS requires MO2_RUST_INDEX_DIR")
++    endif()
++    target_compile_definitions(organizer PRIVATE MO2_RUST_INCREMENTAL_VFS)
++endif()
++if(NOT MO2_RUST_INDEX_DIR)
++    message(FATAL_ERROR "This development build requires MO2_RUST_INDEX_DIR")
++else()
++    target_compile_definitions(organizer PRIVATE MO2_RUST_INDEX MO2_ARCHIVE_CATALOG)
++    target_include_directories(organizer PRIVATE "${MO2_RUST_INDEX_DIR}/bridge")
++    target_link_libraries(organizer PUBLIC "${MO2_RUST_INDEX_DIR}/bin/mo2_scan.dll.lib")
++    add_custom_command(TARGET organizer POST_BUILD
++        COMMAND ${CMAKE_COMMAND} -E copy_if_different
++        "${MO2_RUST_INDEX_DIR}/bin/mo2_scan.dll" "$<TARGET_FILE_DIR:organizer>"
++        VERBATIM)
++    install(FILES "${MO2_RUST_INDEX_DIR}/bin/mo2_scan.dll" DESTINATION bin)
++endif()
+ set_target_properties(organizer PROPERTIES OUTPUT_NAME "ModOrganizer")
+ mo2_configure_executable(organizer
+ 	WARNINGS OFF
+@@ -126,6 +146,7 @@
+ )
+ 
+ mo2_add_filter(NAME src/mainwindow GROUPS
++    rustpanel
+ 	datatab
+ 	downloadstab
+ 	iconfetcher
+--- a/src/createinstancedialog.ui
++++ b/src/createinstancedialog.ui
+@@ -580,6 +580,7 @@
+          <layout class="QVBoxLayout" name="verticalLayout_28">
+           <item>
+            <widget class="QCheckBox" name="profileInisCheckbox">
++              <property name="checked"><bool>true</bool></property>
+             <property name="toolTip">
+              <string extracomment="Enabling this will copy your game's INI files into each profile, which will override the default INI settings"/>
+             </property>
+@@ -590,6 +591,7 @@
+           </item>
+           <item>
+            <widget class="QCheckBox" name="profileSavesCheckbox">
++              <property name="checked"><bool>true</bool></property>
+             <property name="toolTip">
+              <string extracomment="Enabling this will redirect the game's save files into your active profile, allowing you to separate your saves between profiles"/>
+             </property>
+--- a/src/directoryrefresher.cpp
++++ b/src/directoryrefresher.cpp
+@@ -328,6 +328,7 @@
+   int prio = -1;
+   std::vector<std::wstring> archives;
+   std::set<std::wstring> enabledArchives;
++  bool parseArchives = false;
+   DirectoryStats* stats = nullptr;
+   env::DirectoryWalker walker;
+ 
+@@ -355,7 +356,7 @@
+     SetThisThreadName(QString::fromStdWString(modName + L" refresher"));
+     ds->addFromOrigin(walker, modName, path, prio, *stats);
+ 
+-    if (Settings::instance().archiveParsing()) {
++    if (parseArchives) {
+       QStringList loadOrder;
+       auto gamePlugins = gameFeatures->gameFeature<GamePlugins>();
+       if (gamePlugins) {
+@@ -426,14 +427,14 @@
+         mt.path         = QDir::toNativeSeparators(e.absolutePath).toStdWString();
+         mt.prio         = prio;
+ 
++        mt.parseArchives = Settings::instance().archiveParsing();
+         mt.archives.clear();
+-        for (auto&& a : e.archives) {
+-          mt.archives.push_back(a.toStdWString());
+-        }
+-
+         mt.enabledArchives.clear();
+-        for (auto&& a : m_EnabledArchives) {
+-          mt.enabledArchives.insert(a.toStdWString());
++        if (mt.parseArchives) {
++          for (const auto& a : e.archives)
++            mt.archives.push_back(a.toStdWString());
++          for (const auto& a : m_EnabledArchives)
++            mt.enabledArchives.insert(a.toStdWString());
+         }
+ 
+         mt.stats = &stats[i];
+@@ -481,7 +482,7 @@
+           dummy);
+     }
+ 
+-    std::sort(m_Mods.begin(), m_Mods.end(), [](auto lhs, auto rhs) {
++    std::sort(m_Mods.begin(), m_Mods.end(), [](const auto& lhs, const auto& rhs) {
+       return lhs.priority < rhs.priority;
+     });
+ 
+--- a/src/instancemanager.cpp
++++ b/src/instancemanager.cpp
+@@ -533,6 +533,10 @@
+     }
+   }
+ 
++  // Global instance arguments are simple names under this edition's own root.
++  if (name.contains('/') || name.contains('\\') || name.contains(':') ||
++      name.endsWith('.') || name.endsWith(' ') || QFileInfo(instancePath(name)).isSymLink())
++    return {};
+   return std::make_unique<Instance>(instancePath(name), false, profile);
+ }
+ 
+@@ -555,7 +559,7 @@
+ QString InstanceManager::globalInstancesRootPath() const
+ {
+   return QDir::fromNativeSeparators(
+-      QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation));
++      QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation) + "/Instances");
+ }
+ 
+ QString InstanceManager::iniPath(const QString& instanceDir) const
+@@ -566,7 +570,7 @@
+ std::vector<QString> InstanceManager::globalInstancePaths() const
+ {
+   const QDir root(globalInstancesRootPath());
+-  const auto dirs = root.entryList(QDir::Dirs | QDir::NoDotAndDotDot);
++  const auto dirs = root.entryList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks);
+ 
+   std::vector<QString> list;
+ 
+@@ -603,7 +607,6 @@
+ {
+   const auto lockFile = qApp->applicationDirPath() + "/" +
+                         QString::fromStdWString(AppConfig::portableLockFileName());
+-
+   return !QFile::exists(lockFile);
+ }
+ 
+--- a/src/lootdialog.cpp
++++ b/src/lootdialog.cpp
+@@ -1,4 +1,5 @@
+ #include "lootdialog.h"
++#include <devweb.hpp>
+ #include "loot.h"
+ #include "organizercore.h"
+ #include "ui_lootdialog.h"
+@@ -184,6 +185,7 @@
+ 
+ void LootDialog::createUI()
+ {
++  ensureDevelopmentWebProfile();
+   ui->setupUi(this);
+   ui->progressBar->setMaximum(0);
+ 
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -17,8 +17,11 @@
+ 
+ int run(int argc, char* argv[]);
+ 
++QElapsedTimer developmentClock;
+ int main(int argc, char* argv[])
+ {
++  developmentClock.start();
++  static_assert(sizeof(void*)==8);
+   const int r = run(argc, argv);
+   std::cout << "mod organizer done\n";
+   return r;
+--- a/src/mainwindow.cpp
++++ b/src/mainwindow.cpp
+@@ -149,6 +149,8 @@
+ #include <QVariantList>
+ #include <QVersionNumber>
+ #include <QWebEngineProfile>
++#include <QPointer>
++#include <devweb.hpp>
+ #include <QWhatsThis>
+ #include <QWidgetAction>
+ 
+@@ -227,6 +229,27 @@
+ 
+   hookActivate(edit);
+   hookReset(edit);
++}
++
++void showRustIndex(QWidget*, OrganizerCore&);
++
++namespace {
++QPointer<QWebEngineProfile> devWebProfile;
++}
++
++void ensureDevelopmentWebProfile()
++{
++  if (devWebProfile)
++    return;
++  auto* profile = QWebEngineProfile::defaultProfile();
++  const auto cache = Settings::instance().paths().cache();
++  profile->setPersistentCookiesPolicy(QWebEngineProfile::NoPersistentCookies);
++  profile->setHttpCacheMaximumSize(52428800);
++  profile->setCachePath(cache);
++  profile->setPersistentStoragePath(cache);
++  MOShared::SetThisThreadName("main");
++  devWebProfile = profile;
++  log::debug("Initialized development web profile");
+ }
+ 
+ MainWindow::MainWindow(Settings& settings, OrganizerCore& organizerCore,
+@@ -250,18 +273,17 @@
+   QApplication::setEffectEnabled(Qt::UI_AnimateTooltip, false);
+   QApplication::setEffectEnabled(Qt::UI_FadeTooltip, false);
+ 
+-  QWebEngineProfile::defaultProfile()->setPersistentCookiesPolicy(
+-      QWebEngineProfile::NoPersistentCookies);
+-  QWebEngineProfile::defaultProfile()->setHttpCacheMaximumSize(52428800);
+-  QWebEngineProfile::defaultProfile()->setCachePath(settings.paths().cache());
+-  QWebEngineProfile::defaultProfile()->setPersistentStoragePath(
+-      settings.paths().cache());
+-
+-  // qt resets the thread name somewhere within the QWebEngineProfile calls
+-  // above
+-  MOShared::SetThisThreadName("main");
++  // Ordinary mod management needs no Chromium profile. Initialize before
++  // the first web-backed dialog, or explicitly for startup diagnostics.
++  if (qEnvironmentVariableIntValue("MO2_DEV_VERBOSE_STARTUP") == 1)
++    ensureDevelopmentWebProfile();
+ 
+   ui->setupUi(this);
++  auto rustAction = menuBar()->addAction("Rust index");
++  rustAction->setShortcut(QKeySequence("Ctrl+Shift+I"));
++  connect(rustAction, &QAction::triggered, this, [this] {
++    showRustIndex(this, m_OrganizerCore);
++  });
+   languageChange(settings.interface().language());
+   ui->statusBar->setup(ui, settings);
+ 
+@@ -648,7 +670,7 @@
+     title.append(QString(" (%1%2)").arg(user.name(), premium));
+   }
+ 
+-  this->setWindowTitle(title);
++  this->setWindowTitle("[MO2 RUST FRESH] " + title);
+ }
+ 
+ void MainWindow::resizeLists(bool pluginListCustom)
+@@ -1457,7 +1479,9 @@
+ 
+ void MainWindow::cleanup()
+ {
+-  QWebEngineProfile::defaultProfile()->clearAllVisitedLinks();
++  if (devWebProfile)
++    devWebProfile->clearAllVisitedLinks();
++  devWebProfile.clear();
+ 
+   if (m_IntegratedBrowser) {
+     m_IntegratedBrowser->close();
+@@ -3964,3 +3988,4 @@
+ 
+   QMainWindow::keyReleaseEvent(event);
+ }
++
+--- a/src/moapplication.cpp
++++ b/src/moapplication.cpp
+@@ -146,6 +146,21 @@
+ 
+ MOApplication::MOApplication(int& argc, char** argv) : QApplication(argc, argv)
+ {
++  setApplicationName("MO2RustFresh");
++  if (qEnvironmentVariableIsSet("MO2_DEV_SMOKE")) {
++    QTimer::singleShot(120000, this, [] {
++      QFile report(QCoreApplication::applicationDirPath()+"/blocked.txt");
++      if (report.open(QIODevice::WriteOnly)) {
++        QTextStream stream(&report);
++        for(auto* w : QApplication::topLevelWidgets()) if(w->isVisible()) {
++          stream << w->metaObject()->className() << " " << w->windowTitle() << "\n";
++          for(auto* label : w->findChildren<QLabel*>())
++            if(label->isVisible()) stream << label->text().left(350) << "\n";
++        }
++      }
++      std::_Exit(88);
++    });
++  }
+   TimeThis tt("MOApplication()");
+ 
+   qputenv("QML_DISABLE_DISK_CACHE", "true");
+@@ -203,7 +218,7 @@
+   log::debug("command line: '{}'", QString::fromWCharArray(GetCommandLineW()));
+ 
+   log::info("starting Mod Organizer version {} revision {} in {}, usvfs: {}",
+-            createVersionInfo().displayString(3), GITID,
++            createVersionInfo().displayString(3), GITID "-fresh-1",
+             QCoreApplication::applicationDirPath(), MOShared::getUsvfsVersionString());
+ 
+   if (multiProcess.secondary()) {
+@@ -231,8 +246,12 @@
+ 
+   // logging and checking
+   env::Environment env;
+-  env.dump(*m_settings);
+-  m_settings->dump();
++  // Full diagnostic inventory is opt-in. Always run the environment checks.
++  const bool verboseStartup = qEnvironmentVariableIntValue("MO2_DEV_VERBOSE_STARTUP") == 1;
++  if (verboseStartup) {
++    env.dump(*m_settings);
++    m_settings->dump();
++  }
+   sanity::checkEnvironment(env);
+ 
+   m_modules = std::move(env.onModuleLoaded(qApp, [](auto&& m) {
+@@ -243,10 +262,11 @@
+     sanity::checkIncompatibleModule(m);
+   }));
+ 
+-  auto sslBuildVersion = QSslSocket::sslLibraryBuildVersionString();
+-  auto sslVersion      = QSslSocket::sslLibraryVersionString();
+-  log::debug("SSL Build Version: {}, SSL Runtime Version {}", sslBuildVersion,
+-             sslVersion);
++  if (verboseStartup) {
++    log::debug("SSL Build Version: {}, SSL Runtime Version {}",
++               QSslSocket::sslLibraryBuildVersionString(),
++               QSslSocket::sslLibraryVersionString());
++  }
+ 
+   // nexus interface
+   tt.start("MOApplication::doOneRun() NexusInterface");
+@@ -353,8 +373,11 @@
+         Qt::QueuedConnection);
+ 
+     log::debug("displaying main window");
++    if (qEnvironmentVariableIsSet("MO2_DEV_SMOKE"))
++      mainWindow.setAttribute(Qt::WA_DontShowOnScreen);
+     mainWindow.show();
+-    mainWindow.activateWindow();
++    if (!qEnvironmentVariableIsSet("MO2_DEV_SMOKE"))
++      mainWindow.activateWindow();
+     splash.close();
+ 
+     tt.stop();
+@@ -657,6 +680,8 @@
+ MOSplash::MOSplash(const Settings& settings, const QString& dataPath,
+                    const MOBase::IPluginGame* game)
+ {
++  if (qEnvironmentVariableIsSet("MO2_DEV_SMOKE"))
++    return;
+   const auto splashPath = getSplashPath(settings, dataPath, game);
+   if (splashPath.isEmpty()) {
+     return;
+@@ -721,3 +746,4 @@
+ 
+   return splashPath;
+ }
++
+--- a/src/modinfodialog.cpp
++++ b/src/modinfodialog.cpp
+@@ -18,6 +18,7 @@
+ */
+ 
+ #include "modinfodialog.h"
++#include <devweb.hpp>
+ #include "modinfodialogcategories.h"
+ #include "modinfodialogconflicts.h"
+ #include "modinfodialogesps.h"
+@@ -171,6 +172,7 @@
+       m_plugin(plugin), m_modListView(modListView), m_initialTab(ModInfoTabIDs::None),
+       m_arrangingTabs(false)
+ {
++  ensureDevelopmentWebProfile();
+   ui->setupUi(this);
+ 
+   {
+--- a/src/multiprocess.cpp
++++ b/src/multiprocess.cpp
+@@ -4,7 +4,7 @@
+ #include <log.h>
+ #include <report.h>
+ 
+-static const char s_Key[]  = "mo-43d1a3ad-eeb0-4818-97c9-eda5216c29b5";
++static const char s_Key[]  = "mo2-rust-fresh-30126e18-7560-4124-a8c0-50970402a68d";
+ static const int s_Timeout = 5000;
+ 
+ using MOBase::reportError;
+--- a/src/organizercore.cpp
++++ b/src/organizercore.cpp
+@@ -1,4 +1,5 @@
+ #include "organizercore.h"
++#include <QScopeGuard>
+ #include "categoriesdialog.h"
+ #include "credentialsdialog.h"
+ #include "delayedfilewriter.h"
+@@ -1603,6 +1604,9 @@
+     refreshLists();
+   }
+ 
++  extern QElapsedTimer developmentClock;
++  if (!qApp->property("dev.ready").isValid())
++    qApp->setProperty("dev.ready", developmentClock.elapsed());
+   emit directoryStructureReady();
+ 
+   log::debug("refresh done");
+@@ -1953,6 +1957,22 @@
+     const QString& profileName, const QString& customOverwrite,
+     const QList<MOBase::ExecutableForcedLoadSetting>& forcedLibraries)
+ {
++  // USVFS 0.5.6.1 children use one global diagnostic queue even with private
++  // mapping names. Do not start a child while another organizer owns it.
++  const auto processes = env::getRunningProcesses();
++  const bool busy = processes.empty() ||
++      std::any_of(processes.begin(), processes.end(), [](const auto& process) {
++        return process.pid() != GetCurrentProcessId() &&
++            process.name().compare("ModOrganizer.exe", Qt::CaseInsensitive) == 0;
++      });
++  qApp->setProperty("rust.launchBlocked", busy);
++  if (busy) {
++    if (!qEnvironmentVariableIsSet("MO2_DEV_SMOKE"))
++      QMessageBox::information(qApp->activeWindow(), "MO2 Rust development",
++          "Another Mod Organizer may be active. Close it before starting a "
++          "program here so USVFS diagnostics stay separate.");
++    return false;
++  }
+   saveCurrentProfile();
+ 
+   // need to wait until directory structure is ready
+@@ -1974,6 +1994,8 @@
+   }
+ 
+   try {
++    auto launch = qScopeGuard([] { qApp->setProperty("dev.gameLaunch",false); });
++    qApp->setProperty("dev.gameLaunch",true);
+     m_USVFS.updateMapping(fileMapping(profileName, customOverwrite));
+     m_USVFS.updateForcedLibraries(forcedLibraries);
+   } catch (const UsvfsConnectorException& e) {
+@@ -2029,8 +2051,14 @@
+   }
+ 
+   IPluginGame* game = qApp->property("managed_game").value<IPluginGame*>();
+-  Profile profile(QDir(m_Settings.paths().profiles() + "/" + profileName), game,
+-                  gameFeatures());
++  // Use the editor's current enabled set and priority order, including unsaved edits.
++  std::unique_ptr<Profile> other;
++  Profile* profile = currentProfile();
++  if (!profile || profile->name() != profileName) {
++    other = std::make_unique<Profile>(
++        QDir(m_Settings.paths().profiles() + "/" + profileName), game, gameFeatures());
++    profile = other.get();
++  }
+ 
+   MappingType result;
+ 
+@@ -2043,7 +2071,7 @@
+ 
+   bool overwriteActive = false;
+ 
+-  for (const auto& mod : profile.getActiveMods()) {
++  for (const auto& mod : profile->getActiveMods()) {
+     if (std::get<0>(mod).compare("overwrite", Qt::CaseInsensitive) == 0) {
+       continue;
+     }
+--- a/src/pluginlist.cpp
++++ b/src/pluginlist.cpp
+@@ -29,6 +29,10 @@
+ 
+ #include "shared/windows_error.h"
+ #include <espfile.h>
++#include <atomic>
++#include <exception>
++#include <functional>
++#include <thread>
+ #include <gameplugins.h>
+ #include <iplugingame.h>
+ #include <report.h>
+@@ -206,6 +210,17 @@
+     }
+   }
+ 
++  // Resolve all model, settings and file-origin lookups on the UI thread.
++  // Workers only construct independent ESP records from these value copies.
++  struct HeaderJob {
++    QString name;
++    int origin;
++    std::function<ESPInfo()> parse;
++    std::unique_ptr<ESPInfo> info;
++    std::exception_ptr failure;
++  };
++  std::vector<HeaderJob> headers;
++  headers.reserve(availablePlugins.size());
+   for (const auto& [filename, current] : availablePlugins) {
+     if (m_ESPsByName.contains(filename)) {
+       continue;
+@@ -242,16 +257,62 @@
+         originName           = modInfo->name();
+       }
+ 
+-      m_ESPs.emplace_back(filename, forceLoaded, forceEnabled, forceDisabled,
+-                          originName, ToQString(current->getFullPath()), hasIni,
+-                          loadedArchives, lightPluginsAreSupported,
+-                          mediumPluginsAreSupported);
+-      m_ESPs.rbegin()->priority = -1;
++      const auto path = ToQString(current->getFullPath());
++      const QString pluginName = filename;
++      headers.push_back({pluginName, static_cast<int>(current->getOrigin(archive)),
++                         [=] {
++                           return ESPInfo(pluginName, forceLoaded, forceEnabled,
++                                          forceDisabled, originName, path, hasIni,
++                                          loadedArchives, lightPluginsAreSupported,
++                                          mediumPluginsAreSupported);
++                         }, {}, {}});
+     } catch (const std::exception& e) {
+       reportError(tr("failed to update esp info for file %1 (source id: %2), error: %3")
+                       .arg(filename)
+                       .arg(current->getOrigin(archive))
+                       .arg(e.what()));
++    }
++  }
++
++  if (!headers.empty()) {
++    std::atomic_size_t next{0};
++    auto parse = [&] {
++      for (;;) {
++        const auto i = next.fetch_add(1, std::memory_order_relaxed);
++        if (i >= headers.size())
++          break;
++        auto& h = headers[i];
++        try {
++          h.info = std::make_unique<ESPInfo>(h.parse());
++        } catch (...) {
++          h.failure = std::current_exception();
++        }
++      }
++    };
++    {
++      std::vector<std::jthread> readers;
++      const auto count = std::min<std::size_t>(8, std::thread::hardware_concurrency());
++      for (std::size_t i = 1; i < count && i < headers.size(); ++i) {
++        try {
++          readers.emplace_back(parse);
++        } catch (const std::system_error&) {
++          break;  // The caller drains any remaining jobs.
++        }
++      }
++      parse();
++    }
++    // Publish in precisely the same order as sequential parsing.
++    m_ESPs.reserve(m_ESPs.size() + headers.size());
++    for (auto& h : headers) {
++      try {
++        if (h.failure)
++          std::rethrow_exception(h.failure);
++        h.info->priority = -1;
++        m_ESPs.emplace_back(std::move(*h.info));
++      } catch (const std::exception& e) {
++        reportError(tr("failed to update esp info for file %1 (source id: %2), error: %3")
++                        .arg(h.name).arg(h.origin).arg(e.what()));
++      }
+     }
+   }
+ 
+@@ -1820,7 +1881,7 @@
+                              bool mediumSupported)
+     : name(name), fullPath(fullPath), enabled(forceLoaded), forceLoaded(forceLoaded),
+       forceEnabled(forceEnabled), forceDisabled(forceDisabled), priority(0),
+-      loadOrder(-1), originName(originName), hasIni(hasIni),
++      loadOrder(-1), time{}, originName(originName), hasIni(hasIni),
+       archives(archives.begin(), archives.end()), modSelected(false)
+ {
+   try {
+--- /dev/null
++++ b/src/rustpanel.cpp
+@@ -0,0 +1,175 @@
++#include "organizercore.h"
++#include "profile.h"
++#include "settings.h"
++#include <array>
++#include "pluginlist.h"
++#include "processrunner.h"
++#include <QTemporaryFile>
++#include <windows.h>
++#include <psapi.h>
++#include <QScopeGuard>
++#include <iplugingame.h>
++#include <catalog.hpp>
++#include <QMenuBar>
++#include <QTreeWidget>
++#include <QtConcurrent/QtConcurrentRun>
++#include <QTimer>
++
++namespace {
++struct Snapshot {
++  mo2_rust::Catalog catalog;
++  mo2_rust::ArchiveStats stats{};
++  int result = -1;
++  bool loose = false;
++  qint64 ms = 0;
++  QString string(mo2_rust::Span s) const {
++    auto u = catalog.utf8(s);
++    return QString::fromUtf8(u.data(), qsizetype(u.size()));
++  }
++};
++using View = std::shared_ptr<Snapshot>;
++
++struct Layout {
++  std::array<std::wstring,6> paths;
++  size_t mode;
++};
++View loadIndex(Layout input)
++{
++  auto snap = std::make_shared<Snapshot>();
++  QElapsedTimer clock;
++  clock.start();
++  std::wstring_view args[6];
++  for (size_t i = 0; i < 6; ++i) args[i] = input.paths[i];
++  if (QDir().mkpath(QString::fromStdWString(input.paths[3]))) {
++    snap->result = snap->catalog.resolved(args, snap->stats, input.mode);
++    if (input.mode && snap->result) {
++      snap->loose = true;
++      snap->result = snap->catalog.resolved(args, snap->stats, 0);
++    }
++  }
++  snap->ms = clock.elapsed();
++  return snap;
++}
++}
++
++void showRustIndex(QWidget* owner, OrganizerCore& core)
++{
++  core.currentProfile()->writeModlistNow(true);
++  const QString profile = core.currentProfile()->name();
++  const auto& paths = core.settings().paths();
++  const auto cache = QDir(qApp->property("dataPath").toString()).filePath("cache/RustIndex");
++  const auto data = core.managedGame()->dataDirectory().absolutePath();
++  const Layout input{{paths.profiles().toStdWString(),profile.toStdWString(),
++                      data.toStdWString(),cache.toStdWString(),
++                      paths.mods().toStdWString(),paths.overwrite().toStdWString()},
++                     core.managedGame()->gameName()=="Rust Sandbox" ? 2u : 1u};
++  QDialog dialog(owner);
++  if (qEnvironmentVariableIsSet("MO2_DEV_SMOKE"))
++    dialog.setAttribute(Qt::WA_DontShowOnScreen);
++  dialog.setWindowTitle("Rust index  |  " + profile);
++  dialog.resize(920,540);
++  auto layout = new QVBoxLayout(&dialog);
++  auto status = new QLabel(&dialog);
++  status->setTextFormat(Qt::PlainText);
++  layout->addWidget(status);
++  auto archiveStatus = new QLabel(&dialog);
++  layout->addWidget(archiveStatus);
++  auto controls = new QHBoxLayout;
++  layout->addLayout(controls);
++  auto search = new QLineEdit(&dialog);
++  search->setPlaceholderText("Filter by virtual path");
++  auto conflicts = new QCheckBox("Conflicts only",&dialog);
++  auto refresh = new QPushButton("Refresh index",&dialog);
++  auto deploy = new QPushButton("Prepare VFS",&dialog);
++  controls->addWidget(search,1);
++  for (QWidget* w : std::initializer_list<QWidget*>{conflicts,refresh,deploy})
++    controls->addWidget(w);
++  auto tree = new QTreeWidget(&dialog);
++  tree->setHeaderLabels({"Virtual path","Provider","Container","Result"});
++  tree->setRootIsDecorated(false);
++  tree->setAlternatingRowColors(true);
++  tree->setUniformRowHeights(true);
++  tree->setColumnWidth(0,330);
++  tree->setColumnWidth(1,205);
++  tree->setColumnWidth(2,190);
++  layout->addWidget(tree,1);
++  auto count = new QLabel(&dialog);
++  layout->addWidget(count);
++  auto vfs = new QLabel("Prepare VFS updates the private mapping without starting a game.",&dialog);
++  layout->addWidget(vfs);
++  View current;
++  auto render = [&] {
++    tree->clear();
++    if (!current) return;
++    auto rows = current->catalog.rows();
++    auto sources = current->catalog.sources();
++    QString query = search->text().replace('/','\\');
++    int matches = 0;
++    for (size_t i=0; i<rows.size();) {
++      const auto first = i;
++      while (i<rows.size() && !rows[i++].highest()) {}
++      if (conflicts->isChecked() && i-first == 1) continue;
++      auto path = current->string(rows[first].key);
++      if (!path.contains(query,Qt::CaseInsensitive)) continue;
++      for (size_t j=i; j>first;) {
++        auto& r = rows[--j];
++        if (++matches > 2000) continue;
++        auto item = new QTreeWidgetItem(tree,QStringList{
++          path, current->string(sources[r.source].name),
++          r.archived() ? current->string(r.relative) : QString("Loose file"),
++          r.highest() ? "Winner" : "Overridden"});
++        item->setToolTip(1,current->string(sources[r.source].root));
++        if (r.highest()) {
++          QFont f = item->font(3);
++          f.setBold(true);
++          item->setFont(3,f);
++        }
++      }
++    }
++    count->setText(QString("Showing %1 of %2 matching providers").arg(tree->topLevelItemCount()).arg(matches));
++  };
++  QFutureWatcher<View> watcher;
++  QObject::connect(search,&QLineEdit::textChanged,&dialog,render);
++  QObject::connect(conflicts,&QCheckBox::toggled,&dialog,render);
++  QObject::connect(deploy,&QPushButton::clicked,&dialog,[&] {
++    try {
++      core.prepareVFS();
++      vfs->setText(qApp->property("rust.mapping").toString());
++    } catch (const std::exception& e) {
++      vfs->setText(QString("Mapping failed. %1").arg(QString::fromUtf8(e.what())));
++    }
++  });
++  auto reload = [&] {
++    refresh->setEnabled(false);
++    status->setText("Scanning the saved profile and checking archive tables…");
++    watcher.setFuture(QtConcurrent::run(loadIndex,input));
++  };
++  QObject::connect(refresh,&QPushButton::clicked,&dialog,reload);
++  QObject::connect(&watcher,&QFutureWatcher<View>::finished,&dialog,[&] {
++    refresh->setEnabled(true);
++    const auto next = watcher.result();
++    if (next->result) {
++      status->setText(QString("Index failed (%1). Check the load order, archive files and cache access. %2")
++        .arg(next->result).arg(current ? "Showing previous results." : ""));
++    } else {
++      current = next;
++      size_t rebuilt=0, archives=0, paths=0;
++      for (auto s : current->catalog.sources()) rebuilt += s.rebuilt;
++      for (auto& row : current->catalog.rows()) {
++        archives += row.archived();
++        paths += row.highest();
++      }
++      status->setText(QString("Paths   %1   |   Archive entries   %2   |   %3 of %4 roots rebuilt   |   %5 ms")
++          .arg(paths).arg(archives).arg(rebuilt).arg(current->catalog.sources().size()).arg(current->ms));
++      archiveStatus->setText(QString("Archives parsed   %1 of %2   |   Conflict index %3")
++          .arg(current->stats.parsed).arg(current->stats.containers)
++          .arg(current->stats.published ? "updated" : "reused"));
++      if (current->loose)
++        archiveStatus->setText("Showing loose files only. Archive index unavailable for this profile.");
++      render();
++    }
++  });
++  reload();
++  dialog.exec();
++  watcher.waitForFinished();
++}
+--- a/src/sanitychecks.cpp
++++ b/src/sanitychecks.cpp
+@@ -179,7 +179,7 @@
+ {
+   // files that are likely to be eaten
+   static const QStringList files(
+-      {"helper.exe", "nxmhandler.exe", "usvfs_proxy_x64.exe", "usvfs_proxy_x86.exe",
++      {"helper.exe", "usvfs_proxy_x64.exe", "usvfs_proxy_x86.exe",
+        "usvfs_x64.dll", "usvfs_x86.dll", "loot/loot.dll", "loot/lootcli.exe"});
+ 
+   log::debug("  . missing files");
+--- a/src/settings.cpp
++++ b/src/settings.cpp
+@@ -122,7 +122,7 @@
+   };
+ 
+   version({2, 2, 0}, [&] {
+-    remove(m_Settings, "Settings", "steam_password");
++    remove(m_Settings, "Settings", "MO2RustFresh_steam_password");
+     remove(m_Settings, "Settings", "nexus_username");
+     remove(m_Settings, "Settings", "nexus_password");
+     remove(m_Settings, "Settings", "nexus_login");
+@@ -196,7 +196,7 @@
+ 
+ bool Settings::checkForUpdates() const
+ {
+-  return get<bool>(m_Settings, "Settings", "check_for_updates", true);
++  return get<bool>(m_Settings, "Settings", "check_for_updates", false);
+ }
+ 
+ void Settings::setCheckForUpdates(bool b)
+@@ -1974,27 +1974,9 @@
+   set(m_Settings, "Settings", "category_mappings", b);
+ }
+ 
+-void NexusSettings::registerAsNXMHandler(bool force)
+-{
+-  const auto nxmPath = QCoreApplication::applicationDirPath() + "/" +
+-                       QString::fromStdWString(AppConfig::nxmHandlerExe());
+-
+-  const auto executable = QCoreApplication::applicationFilePath();
+-
+-  QString mode       = force ? "forcereg" : "reg";
+-  QString parameters = mode + " " + m_Parent.game().plugin()->gameShortName();
+-  for (const QString& altGame : m_Parent.game().plugin()->validShortNames()) {
+-    parameters += "," + altGame;
+-  }
+-  parameters += " \"" + executable + "\"";
+-
+-  const auto r = shell::Execute(nxmPath, parameters);
+-
+-  if (!r.success()) {
+-    QMessageBox::critical(
+-        nullptr, QObject::tr("Failed"),
+-        QObject::tr("Failed to start the helper application: %1").arg(r.toString()));
+-  }
++void NexusSettings::registerAsNXMHandler(bool)
++{
++  // Preserve the system URL association.
+ }
+ 
+ std::vector<std::chrono::seconds> NexusSettings::validationTimeouts() const
+@@ -2094,7 +2076,7 @@
+ bool SteamSettings::login(QString& username, QString& password) const
+ {
+   username = get<QString>(m_Settings, "Settings", "steam_username", "");
+-  password = getWindowsCredential("steam_password");
++  password = getWindowsCredential("MO2RustFresh_steam_password");
+ 
+   return !username.isEmpty() && !password.isEmpty();
+ }
+@@ -2108,7 +2090,7 @@
+     set(m_Settings, "Settings", "steam_username", username);
+   }
+ 
+-  if (!setWindowsCredential("steam_password", password)) {
++  if (!setWindowsCredential("MO2RustFresh_steam_password", password)) {
+     const auto e = GetLastError();
+     log::error("Storing or deleting password failed: {}", formatSystemMessage(e));
+   }
+@@ -2415,19 +2397,7 @@
+ 
+ void GlobalSettings::updateRegistryKey()
+ {
+-  const QString OldOrganization  = "Tannin";
+-  const QString OldApplication   = "Mod Organizer";
+-  const QString OldInstanceValue = "CurrentInstance";
+-
+-  const QString OldRootKey = "Software\\" + OldOrganization;
+-
+-  if (env::registryValueExists(OldRootKey + "\\" + OldApplication, OldInstanceValue)) {
+-    QSettings old(OldOrganization, OldApplication);
+-    setCurrentInstance(old.value(OldInstanceValue).toString());
+-    old.remove(OldInstanceValue);
+-  }
+-
+-  env::deleteRegistryKeyIfEmpty(OldRootKey);
++  // Development builds never migrate production settings.
+ }
+ 
+ QString GlobalSettings::currentInstance()
+@@ -2442,10 +2412,8 @@
+ 
+ QSettings GlobalSettings::settings()
+ {
+-  const QString Organization = "Mod Organizer Team";
+-  const QString Application  = "Mod Organizer";
+-
+-  return QSettings(Organization, Application);
++  return QSettings(QCoreApplication::applicationDirPath() + "/MO2RustFresh.ini",
++                   QSettings::IniFormat);
+ }
+ 
+ bool GlobalSettings::hideCreateInstanceIntro()
+@@ -2490,7 +2458,7 @@
+ 
+ bool GlobalSettings::nexusApiKey(QString& apiKey)
+ {
+-  QString tempKey = getWindowsCredential("APIKEY");
++  QString tempKey = getWindowsCredential("MO2RustFresh_APIKEY");
+   if (tempKey.isEmpty())
+     return false;
+ 
+@@ -2500,7 +2468,7 @@
+ 
+ bool GlobalSettings::setNexusApiKey(const QString& apiKey)
+ {
+-  if (!setWindowsCredential("APIKEY", apiKey)) {
++  if (!setWindowsCredential("MO2RustFresh_APIKEY", apiKey)) {
+     const auto e = GetLastError();
+     log::error("Storing API key failed: {}", formatSystemMessage(e));
+     return false;
+@@ -2516,7 +2484,7 @@
+ 
+ bool GlobalSettings::hasNexusApiKey()
+ {
+-  return !getWindowsCredential("APIKEY").isEmpty();
++  return !getWindowsCredential("MO2RustFresh_APIKEY").isEmpty();
+ }
+ 
+ void GlobalSettings::resetDialogs()
+--- a/src/shared/directoryentry.cpp
++++ b/src/shared/directoryentry.cpp
+@@ -18,6 +18,8 @@
+ */
+ 
+ #include "directoryentry.h"
++#include <atomic>
++std::atomic_size_t rustWalkCount{0};
+ #include "../envfs.h"
+ #include "fileentry.h"
+ #include "filesorigin.h"
+@@ -335,6 +337,12 @@
+ const FileEntryPtr DirectoryEntry::findFile(const std::wstring& name,
+                                             bool alreadyLowerCase) const
+ {
++#ifdef MO2_RUST_INDEX
++  if (auto id = m_FilesLookup.get(alreadyLowerCase ? name : ToLowerCopy(name))) {
++    return m_FileRegister->getFile(*id);
++  }
++  return FileEntryPtr();
++#else
+   FilesLookup::const_iterator iter;
+ 
+   if (alreadyLowerCase) {
+@@ -348,10 +356,17 @@
+   } else {
+     return FileEntryPtr();
+   }
++#endif
+ }
+ 
+ const FileEntryPtr DirectoryEntry::findFile(const DirectoryEntryFileKey& key) const
+ {
++#ifdef MO2_RUST_INDEX
++  if (auto id = m_FilesLookup.get(key.value)) {
++    return m_FileRegister->getFile(*id);
++  }
++  return FileEntryPtr();
++#else
+   auto iter = m_FilesLookup.find(key);
+ 
+   if (iter != m_FilesLookup.end()) {
+@@ -359,6 +374,7 @@
+   } else {
+     return FileEntryPtr();
+   }
++#endif
+ }
+ 
+ bool DirectoryEntry::hasFile(const std::wstring& name) const
+@@ -535,11 +551,23 @@
+   std::wstring fileNameLower = ToLowerCopy(fileName);
+   FileEntryPtr fe;
+ 
++#ifndef MO2_RUST_INDEX
+   DirectoryEntryFileKey key(std::move(fileNameLower));
++#endif
+ 
+   {
+     std::unique_lock lock(m_FilesMutex);
+ 
++#ifdef MO2_RUST_INDEX
++    std::optional<FileIndex> found;
++    elapsed(stats.filesLookupTimes, [&] {
++      found = m_FilesLookup.get(fileNameLower);
++    });
++    if (found) {
++      lock.unlock();
++      ++stats.fileExists;
++      fe = m_FileRegister->getFile(*found);
++#else
+     FilesLookup::iterator itor;
+ 
+     elapsed(stats.filesLookupTimes, [&] {
+@@ -550,14 +578,21 @@
+       lock.unlock();
+       ++stats.fileExists;
+       fe = m_FileRegister->getFile(itor->second);
++#endif
+     } else {
+       ++stats.fileCreate;
+       fe = m_FileRegister->createFile(std::wstring(fileName.begin(), fileName.end()),
+                                       this, stats);
+ 
++#ifdef MO2_RUST_INDEX
++      elapsed(stats.addFileTimes, [&] {
++        addFileToList(std::move(fileNameLower), fe->getIndex());
++      });
++#else
+       elapsed(stats.addFileTimes, [&] {
+         addFileToList(std::move(key.value), fe->getIndex());
+       });
++#endif
+ 
+       // fileNameLower has moved from this point
+     }
+@@ -630,6 +665,20 @@
+   Context cx = {origin, stats};
+   cx.current.push(this);
+ 
++#ifdef MO2_RUST_INDEX
++  static const bool nativeWalker = qEnvironmentVariableIsSet("MO2_DEV_REFERENCE");
++  if (!nativeWalker && mo2_rust::walk(
++          path,
++          [&](std::wstring_view name) { onDirectoryStart(&cx, name); },
++          [&](std::wstring_view name) { onDirectoryEnd(&cx, name); },
++          [&](std::wstring_view name, uint64_t time, uint64_t) {
++            FILETIME ft{static_cast<DWORD>(time), static_cast<DWORD>(time >> 32)};
++            onFile(&cx, name, ft);
++          })) {
++    ++rustWalkCount;
++    return;
++  }
++#endif
+   walker.forEachEntry(
+       path, &cx,
+       [](void* pcx, std::wstring_view path) {
+@@ -860,11 +909,16 @@
+                    index, getName());
+       }
+     } else {
++#ifdef MO2_RUST_INDEX
++      m_FilesLookup.eraseName(iter->first);
++#endif
+       list.erase(iter);
+     }
+   };
+ 
++#ifndef MO2_RUST_INDEX
+   removeFrom(m_FilesLookup);
++#endif
+   removeFrom(m_Files);
+ }
+ 
+@@ -872,12 +926,16 @@
+ {
+   for (auto iter = m_Files.begin(); iter != m_Files.end();) {
+     if (indices.find(iter->second) != indices.end()) {
++#ifdef MO2_RUST_INDEX
++      m_FilesLookup.eraseName(iter->first);
++#endif
+       iter = m_Files.erase(iter);
+     } else {
+       ++iter;
+     }
+   }
+ 
++#ifndef MO2_RUST_INDEX
+   for (auto iter = m_FilesLookup.begin(); iter != m_FilesLookup.end();) {
+     if (indices.find(iter->second) != indices.end()) {
+       iter = m_FilesLookup.erase(iter);
+@@ -885,6 +943,7 @@
+       ++iter;
+     }
+   }
++#endif
+ }
+ 
+ void DirectoryEntry::addFileToList(std::wstring fileNameLower, FileIndex index)
+--- a/src/shared/directoryentry.h
++++ b/src/shared/directoryentry.h
+@@ -21,6 +21,9 @@
+ #define MO_REGISTER_DIRECTORYENTRY_INCLUDED
+ 
+ #include "fileregister.h"
++#ifdef MO2_RUST_INDEX
++#include <mo2_rust.hpp>
++#endif
+ #include <bsatk.h>
+ 
+ namespace env
+@@ -206,7 +209,11 @@
+ 
+ private:
+   using FilesMap             = std::map<std::wstring, FileIndex>;
++#ifdef MO2_RUST_INDEX
++  using FilesLookup          = mo2_rust::Lookup;
++#else
+   using FilesLookup          = std::unordered_map<DirectoryEntryFileKey, FileIndex>;
++#endif
+   using SubDirectoriesLookup = std::unordered_map<std::wstring, DirectoryEntry*>;
+ 
+   boost::shared_ptr<FileRegister> m_FileRegister;
+--- a/src/spawn.cpp
++++ b/src/spawn.cpp
+@@ -710,6 +710,10 @@
+ {
+   HANDLE handle = INVALID_HANDLE_VALUE;
+   const auto e  = spawn::spawn(sp, handle);
++  if (qEnvironmentVariableIsSet("MO2_DEV_SMOKE") && e != ERROR_SUCCESS) {
++    log::error("Test launch failed with Windows error {}", e);
++    return INVALID_HANDLE_VALUE;
++  }
+ 
+   switch (e) {
+   case ERROR_SUCCESS: {
+--- a/src/updatedialog.cpp
++++ b/src/updatedialog.cpp
+@@ -1,4 +1,5 @@
+ #include "updatedialog.h"
++#include <devweb.hpp>
+ #include "ui_updatedialog.h"
+ 
+ #include "lootdialog.h"  // for MarkdownPage
+@@ -11,6 +12,7 @@
+       ui(new Ui::UpdateDialog)
+ {
+   // Basic UI stuff
++  ensureDevelopmentWebProfile();
+   ui->setupUi(this);
+   connect(ui->installButton, &QPushButton::pressed, this, [&] {
+     done(QDialog::Accepted);
+--- a/src/usvfsconnector.cpp
++++ b/src/usvfsconnector.cpp
+@@ -23,6 +23,7 @@
+ #include "settings.h"
+ #include "shared/util.h"
+ #include <QCoreApplication>
++#include <QCryptographicHash>
+ #include <QDateTime>
+ #include <QProgressDialog>
+ #include <QTemporaryFile>
+@@ -31,8 +32,11 @@
+ #include <qstandardpaths.h>
+ #include <sstream>
+ #include <usvfs.h>
+-
+-static const char SHMID[] = "mod_organizer_instance";
++#ifdef MO2_RUST_INCREMENTAL_VFS
++#include <usvfs_controller.hpp>
++#endif
++
++static const char SHMID[] = "mo2_rust_fresh_30126e18";
+ using namespace MOBase;
+ 
+ std::string to_hex(void* bufferIn, size_t bufferSize)
+@@ -88,19 +92,9 @@
+   m_QuitRequested = true;
+ }
+ 
+-LogLevel toUsvfsLogLevel(log::Levels level)
+-{
+-  switch (level) {
+-  case log::Info:
+-    return LogLevel::Info;
+-  case log::Warning:
+-    return LogLevel::Warning;
+-  case log::Error:
+-    return LogLevel::Error;
+-  case log::Debug:  // fall-through
+-  default:
+-    return LogLevel::Debug;
+-  }
++LogLevel toUsvfsLogLevel(log::Levels)
++{
++  return LogLevel::Error;
+ }
+ 
+ CrashDumpsType toUsvfsCrashDumpsType(env::CoreDumpTypes type)
+@@ -142,7 +136,7 @@
+   usvfsSetCrashDumpPath(params, dumpPath.c_str());
+   usvfsSetProcessDelay(params, delay.count());
+ 
+-  usvfsInitLogging(false);
++  usvfsInitLogging(true); // Leave the shared logging queue alone.
+ 
+   log::debug("initializing usvfs:\n"
+              " . instance: {}\n"
+@@ -177,12 +171,7 @@
+ 
+   usvfsClearLibraryForceLoads();
+ 
+-  m_LogWorker.moveToThread(&m_WorkerThread);
+-
+-  connect(&m_WorkerThread, SIGNAL(started()), &m_LogWorker, SLOT(process()));
+-  connect(&m_LogWorker, SIGNAL(finished()), &m_WorkerThread, SLOT(quit()));
+-
+-  m_WorkerThread.start(QThread::LowestPriority);
++  // Start the diagnostic queue only for a launch approved by beforeRun().
+ }
+ 
+ UsvfsConnector::~UsvfsConnector()
+@@ -200,14 +189,69 @@
+   QProgressDialog progress(qApp->activeWindow());
+   progress.setLabelText(tr("Preparing vfs"));
+   progress.setMaximum(static_cast<int>(mapping.size()));
+-  progress.show();
++  if (!qEnvironmentVariableIsSet("MO2_DEV_SMOKE"))
++    progress.show();
+ 
+   int value = 0;
+   int files = 0;
+   int dirs  = 0;
+ 
++  qApp->setProperty("rust.mapping", "Standard MO2 mapping (fallback)");
+   log::debug("Updating VFS mappings...");
+ 
++#ifdef MO2_RUST_INCREMENTAL_VFS
++  // Keep the host's exact ordering, including plugin, save and write mappings.
++  // Defer to the original path if the adapter cannot represent the input.
++  if (!mapping.empty() && !qEnvironmentVariableIsSet("MO2_DEV_REFERENCE")) {
++    if (!m_RustController)
++      m_RustController = std::make_unique<mo2_rust::VerifiedController>();
++    const auto& settings = Settings::instance();
++    const auto suffixList = settings.skipFileSuffixes();
++    const auto dirList = settings.skipDirectories();
++    std::vector<std::wstring> strings;
++    strings.reserve(mapping.size() * 2 + suffixList.size() + dirList.size());
++    std::vector<mo2_rust::MappingV4> mounts;
++    std::vector<mo2_rust::Wide> suffixes, dirs;
++    for (const auto& m : mapping) {
++      const auto& source = strings.emplace_back(m.source.toStdWString());
++      const auto& target = strings.emplace_back(m.destination.toStdWString());
++      mounts.emplace_back(source, target, m.isDirectory, m.createTarget);
++    }
++    for (const auto& s : suffixList)
++      if (!s.isEmpty())
++        suffixes.emplace_back(strings.emplace_back(s.toStdWString()));
++    for (const auto& s : dirList)
++      if (!s.isEmpty())
++        dirs.emplace_back(strings.emplace_back(s.toStdWString()));
++    mo2_rust::UpdateV4 stats{};
++    if (m_RustController->update(mounts, suffixes, dirs, 24, stats)) {
++      const QString label = stats.mode == 3 ? "Unchanged" :
++                            (stats.mode == 2 ? "File patch" : "Full rebuild");
++      qApp->setProperty("rust.mapping", QString("%1   |   %2   |   %3 files   |   %4 folders")
++          .arg(label).arg(stats.calls == 1 ? QString("1 mapping call") : QString("%1 mapping calls").arg(stats.calls))
++          .arg(stats.files).arg(stats.directories));
++      log::debug("VFS timing plan={} apply={} verify={} ms retries={}",
++                 m_RustController->planMs, m_RustController->deployMs,
++                 m_RustController->verifyMs, m_RustController->retries);
++      log::debug("VFS memory table={} used={} retained={} dump={}",
++                 m_RustController->tableCapacity, m_RustController->tableUsed,
++                 m_RustController->retained(), m_RustController->verifiedSnapshot().size());
++      log::debug("VFS directory batches {}", m_RustController->batches);
++      log::debug("Rust VFS mode {}: {} links, {} files, {} directories",
++                 stats.mode, stats.calls, stats.files, stats.directories);
++      if (qEnvironmentVariableIsSet("MO2_DEV_SMOKE") &&
++          qEnvironmentVariableIsSet("MO2_DEV_AUDIT_TREE")) {
++        const auto tree = m_RustController->verifiedSnapshot();
++        const auto digest = QCryptographicHash::hash(
++            QByteArrayView(tree.data(), qsizetype(tree.size())), QCryptographicHash::Sha256);
++        log::debug("Verified VFS bytes={} sha256={}", tree.size(), digest.toHex().toStdString());
++      }
++      return;
++    }
++    log::warn("Rust VFS unavailable, rebuilding via original controller");
++  }
++  m_RustController.reset();
++#endif
+   usvfsClearVirtualMappings();
+ 
+   for (auto map : mapping) {
+@@ -235,6 +279,7 @@
+   const auto end  = std::chrono::high_resolution_clock::now();
+   const auto time = std::chrono::duration_cast<std::chrono::milliseconds>(end - start);
+ 
++  qApp->setProperty("rust.mapping", QString("Native rebuild   |   %1 mapping calls").arg(dirs+files));
+   log::debug("VFS mappings updated, linked {} dirs and {} files in {}ms", dirs, files,
+              time.count());
+ }
+@@ -258,6 +303,9 @@
+   usvfsSetProcessDelay(p, duration_cast<milliseconds>(spawnDelay).count());
+ 
+   usvfsUpdateParameters(p);
++#ifdef MO2_RUST_INCREMENTAL_VFS
++  m_RustController.reset();
++#endif
+   usvfsFreeParameters(p);
+ 
+   usvfsClearExecutableBlacklist();
+@@ -285,6 +333,15 @@
+ void UsvfsConnector::updateForcedLibraries(
+     const QList<MOBase::ExecutableForcedLoadSetting>& forcedLibraries)
+ {
++  // The stock 32-bit MO2 proxy needs the USVFS diagnostic queue. Only
++  // initialize it after the other-instance check, never during indexing.
++  if (!m_WorkerThread.isRunning()) {
++    usvfsInitLogging(false);
++    m_LogWorker.moveToThread(&m_WorkerThread);
++    connect(&m_WorkerThread, SIGNAL(started()), &m_LogWorker, SLOT(process()));
++    connect(&m_LogWorker, SIGNAL(finished()), &m_WorkerThread, SLOT(quit()));
++    m_WorkerThread.start(QThread::LowestPriority);
++  }
+   usvfsClearLibraryForceLoads();
+   for (auto setting : forcedLibraries) {
+     if (setting.enabled()) {
+--- a/src/usvfsconnector.h
++++ b/src/usvfsconnector.h
+@@ -31,6 +31,10 @@
+ #include <filemapping.h>
+ #include <log.h>
+ #include <usvfsparameters.h>
++#ifdef MO2_RUST_INCREMENTAL_VFS
++#include <memory>
++namespace mo2_rust { class VerifiedController; }
++#endif
+ 
+ class LogWorker : public QThread
+ {
+@@ -93,6 +97,9 @@
+ private:
+   LogWorker m_LogWorker;
+   QThread m_WorkerThread;
++#ifdef MO2_RUST_INCREMENTAL_VFS
++  std::unique_ptr<mo2_rust::VerifiedController> m_RustController;
++#endif
+ };
+ 
+ CrashDumpsType crashDumpsType(int type);

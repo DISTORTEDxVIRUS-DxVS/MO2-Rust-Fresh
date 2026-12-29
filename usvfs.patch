@@ -1,0 +1,288 @@
+diff --git a/src/shared/directory_tree.h b/src/shared/directory_tree.h
+index 1f83345..c68e310 100644
+--- a/src/shared/directory_tree.h
++++ b/src/shared/directory_tree.h
+@@ -101,10 +101,15 @@ public:
+ 
+   // checks if next() would return false
+   //
+-  bool peekNext() const
+-  {
+-    auto copy = *this;
+-    return copy.next();
++  bool peekNext()
++  {
++    // Look ahead without allocating a copy of the entire absolute path.
++    const auto begin = m_begin;
++    const auto end = m_end;
++    const bool result = next();
++    m_begin = begin;
++    m_end = end;
++    return result;
+   }
+ 
+   // the current component, empty when next() returned false
+diff --git a/src/shared/tree_container.h b/src/shared/tree_container.h
+index 598c846..b15e97f 100644
+--- a/src/shared/tree_container.h
++++ b/src/shared/tree_container.h
+@@ -194,6 +194,48 @@ public:
+     }
+   }
+ 
++  // One writer per directory enumeration on the controller thread. No
++  // pointer survives the call chain, a clear, or a change of memory segment.
++  // Existing addNode handles overwrite, flags, case folding and allocation.
++  auto directoryWriter(fs::path directory)
++  {
++    return [this, directory = std::move(directory),
++            owner = std::weak_ptr<SharedMemoryT>{}, parent = static_cast<TreeT*>(nullptr)]
++           (const std::string& leaf, const auto& data, TreeFlags flags) mutable {
++      if (leaf.empty() || leaf == "." || leaf == ".." ||
++          leaf.find_first_of("/\\:") != std::string::npos) {
++        addFile(directory / leaf, data, flags);
++        return;
++      }
++
++      for (;;) {
++        auto* root = get();
++        if (!parent || owner.lock() != m_SHM) {
++          parent = root;
++          DecomposablePath parts(directory.string());
++          do {
++            const auto it = parent->m_Nodes.find(parts.current());
++            if (it == parent->m_Nodes.end()) {
++              parent = nullptr;
++              addFile(directory / leaf, data, flags);
++              return;
++            }
++            parent = it->second.get().get();
++          } while (parts.next());
++          owner = m_SHM;
++        }
++        try {
++          DecomposablePath name(leaf);
++          addNode(parent, name, data, true, flags, allocator());
++          return;
++        } catch (const bi::bad_alloc&) {
++          parent = nullptr;
++          reassign();
++        }
++      }
++    };
++  }
++
+   /**
+   * @brief add a new directory to the tree
+   *
+@@ -225,6 +267,12 @@ public:
+     }
+   }
+ 
++  void occupancy(size_t& capacity, size_t& used) const
++  {
++    capacity = m_SHM->get_size();
++    used = capacity - m_SHM->get_free_memory();
++  }
++
+   void getBuffer(void *&buffer, size_t &bufferSize) const
+   {
+     buffer = m_SHM->get_address();
+diff --git a/src/usvfs_dll/hookcontext.cpp b/src/usvfs_dll/hookcontext.cpp
+index 0a75faa..6a5141b 100644
+--- a/src/usvfs_dll/hookcontext.cpp
++++ b/src/usvfs_dll/hookcontext.cpp
+@@ -60,7 +60,9 @@ void printBuffer(const char *buffer, size_t size)
+ HookContext::HookContext(const usvfsParameters& params, HMODULE module)
+   : m_ConfigurationSHM(bi::open_or_create, params.instanceName, 64 * 1024)
+   , m_Parameters(retrieveParameters(params))
+-  , m_Tree(m_Parameters->currentSHMName(), 4 * 1024 * 1024) // 4 MiB empirically covers most small setups without need to resize
++  // TTW development controller. Avoid repeated whole-tree copies on first use.
++  // Keep the stock growth path for profiles exceeding this initial capacity.
++  , m_Tree(m_Parameters->currentSHMName(), 48 * 1024 * 1024)
+   , m_InverseTree(m_Parameters->currentInverseSHMName(), 128 * 1024) // 128 KiB should cover reverse tree for even larger setups
+   , m_DebugMode(params.debugMode)
+   , m_DLLModule(module)
+diff --git a/src/usvfs_dll/usvfs.cpp b/src/usvfs_dll/usvfs.cpp
+index 5024975..823320e 100644
+--- a/src/usvfs_dll/usvfs.cpp
++++ b/src/usvfs_dll/usvfs.cpp
+@@ -706,7 +706,21 @@ static usvfs::shared::TreeFlags convertRedirectionFlags(unsigned int flags)
+   return result;
+ }
+ 
+-BOOL WINAPI usvfsVirtualLinkDirectoryStatic(LPCWSTR source, LPCWSTR destination, unsigned int flags)
++namespace {
++struct ScanEvent8 {
++  std::uint32_t offset, length, kind, reserved;
++  std::uint64_t modified, size;
++};
++static_assert(sizeof(ScanEvent8)==32);
++struct Listing8 {
++  std::vector<winapi::ex::wide::FileResult> entries;
++  std::vector<size_t> children;
++};
++using Listings8 = std::vector<Listing8>;
++}
++
++static BOOL linkDirectory8(LPCWSTR source, LPCWSTR destination, unsigned int flags,
++                           const Listings8* snapshot, size_t current)
+ {
+   // TODO change notification not yet implemented
+   try {
+@@ -733,19 +747,26 @@ BOOL WINAPI usvfsVirtualLinkDirectoryStatic(LPCWSTR source, LPCWSTR destination,
+     const auto skipFileSuffixes = context->skipFileSuffixes();
+ 
+     if ((flags & LINKFLAG_RECURSIVE) != 0) {
++      auto appendFile = context->redirectionTable().directoryWriter(bfs::path(destination));
+       std::wstring sourceP(source);
+       std::wstring sourceW      = sourceP + L"\\";
+       std::wstring destinationW = std::wstring(destination) + L"\\";
+       if (sourceP.length() >= MAX_PATH && !ush::startswith(sourceP.c_str(), LR"(\\?\)"))
+         sourceP = LR"(\\?\)" + sourceP;
+ 
+-      for (winapi::ex::wide::FileResult file :
+-           winapi::ex::wide::quickFindFiles(sourceP.c_str(), L"*")) {
++      std::vector<winapi::ex::wide::FileResult> disk;
++      if (!snapshot)
++        disk = winapi::ex::wide::quickFindFiles(sourceP.c_str(), L"*");
++      const auto& entries = snapshot ? snapshot->at(current).entries : disk;
++      size_t nextDirectory = 0;
++      for (const auto& file : entries) {
+         if (file.attributes & FILE_ATTRIBUTE_DIRECTORY) {
+           if ((file.fileName != L".") && (file.fileName != L"..")) {
+ 
+             const auto nameU8 = ush::string_cast<std::string>(file.fileName.c_str(),
+                                                               ush::CodePage::UTF8);
++            // Consume the index even for excluded subtrees.
++            const auto child = snapshot ? snapshot->at(current).children.at(nextDirectory++) : 0;
+             // Check if the directory should be skipped
+             if (fileNameInSkipDirectories(nameU8, skipDirectories)) {
+               // Fail if we desire to fail when a dir/file is skipped
+@@ -757,8 +778,10 @@ BOOL WINAPI usvfsVirtualLinkDirectoryStatic(LPCWSTR source, LPCWSTR destination,
+               continue;
+             }
+ 
+-            usvfsVirtualLinkDirectoryStatic((sourceW + file.fileName).c_str(),
+-                                       (destinationW + file.fileName).c_str(), flags);
++            const auto linked = linkDirectory8((sourceW + file.fileName).c_str(),
++                                (destinationW + file.fileName).c_str(), flags, snapshot, child);
++            if (snapshot && !linked)
++              return FALSE;
+           }
+         } else {
+           const auto nameU8 = ush::string_cast<std::string>(file.fileName.c_str(), ush::CodePage::UTF8);
+@@ -776,8 +799,7 @@ BOOL WINAPI usvfsVirtualLinkDirectoryStatic(LPCWSTR source, LPCWSTR destination,
+ 
+           // TODO could save memory here by storing only the file name for the
+           // source and constructing the full name using the parent directory
+-          context->redirectionTable().addFile(
+-              bfs::path(destination) / nameU8,
++          appendFile(nameU8,
+               usvfs::RedirectionDataLocal(sourceU8 + nameU8), true);
+ 
+           if (shouldAddToInverseTree(nameU8)) {
+@@ -805,6 +827,52 @@ BOOL WINAPI usvfsVirtualLinkDirectoryStatic(LPCWSTR source, LPCWSTR destination,
+ }
+ 
+ 
++BOOL WINAPI usvfsVirtualLinkDirectoryStatic(LPCWSTR source, LPCWSTR destination, unsigned int flags)
++{
++  return linkDirectory8(source, destination, flags, nullptr, 0);
++}
++
++// Optional controller entry point for the dev host. Consume the current
++// validated scan synchronously. No pointers escape or cross into child processes.
++extern "C" __declspec(dllexport) BOOL WINAPI usvfsLinkSnapshot8(
++    LPCWSTR source, LPCWSTR destination, unsigned int flags,
++    const ScanEvent8* events, size_t count, LPCWSTR names, size_t units)
++{
++  if (!source || !destination || (count && !events) || (units && !names) ||
++      !(flags & LINKFLAG_RECURSIVE))
++    return FALSE;
++  try {
++    Listings8 listing(1);
++    std::vector<size_t> parents{0};
++    for (size_t i=0; i<count; ++i) {
++      const auto& e = events[i];
++      if (e.kind == 2) {
++        if (parents.size() <= 1) return FALSE;
++        parents.pop_back();
++        continue;
++      }
++      if ((e.kind != 1 && e.kind != 3) || !e.length || e.offset > units ||
++          e.length > units - e.offset)
++        return FALSE;
++      std::wstring name(names + e.offset, e.length);
++      if (name == L"." || name == L".." ||
++          name.find_first_of(L"/\\:\0",0,4) != std::wstring::npos)
++        return FALSE;
++      auto& folder = listing.at(parents.back());
++      folder.entries.push_back({std::move(name), e.kind == 1 ? DWORD(FILE_ATTRIBUTE_DIRECTORY) : 0ul});
++      if (e.kind == 1) {
++        folder.children.push_back(listing.size());
++        parents.push_back(listing.size());
++        listing.emplace_back();
++      }
++    }
++    if (parents.size()!=1) return FALSE;
++    return linkDirectory8(source, destination, flags, &listing, 0);
++  } catch (...) {
++    return FALSE;
++  }
++}
++
+ BOOL WINAPI usvfsCreateProcessHooked(LPCWSTR lpApplicationName
+                                 , LPWSTR lpCommandLine
+                                 , LPSECURITY_ATTRIBUTES lpProcessAttributes
+@@ -854,6 +922,50 @@ BOOL WINAPI usvfsCreateProcessHooked(LPCWSTR lpApplicationName
+ }
+ 
+ 
++namespace {
++using DumpSink9 = BOOL (__cdecl *)(void*,const char*,size_t);
++
++// Reuse dumpTree's exact serialization, flushing bounded chunks to the host.
++// This keeps the original public dump function intact for other clients.
++class DumpBuffer9 final : public std::streambuf {
++  DumpSink9 sink;
++  void* owner;
++  std::vector<char> block;
++public:
++  DumpBuffer9(DumpSink9 fn,void* ctx):sink(fn),owner(ctx),block(65536) {
++    setp(block.data(),block.data()+block.size());
++  }
++  int sync() override {
++    const size_t n = static_cast<size_t>(pptr()-pbase());
++    if (n && !sink(owner,pbase(),n)) return -1;
++    setp(block.data(),block.data()+block.size());
++    return 0;
++  }
++  int_type overflow(int_type ch) override {
++    if (sync()!=0) return traits_type::eof();
++    if (!traits_type::eq_int_type(ch,traits_type::eof()))
++      return sputc(traits_type::to_char_type(ch));
++    return traits_type::not_eof(ch);
++  }
++};
++}
++
++extern "C" __declspec(dllexport) BOOL WINAPI usvfsStreamTree9(
++    DumpSink9 sink, void* owner, size_t* capacity, size_t* used)
++{
++  if (!sink || !capacity || !used) return FALSE;
++  try {
++    auto& table = context->redirectionTable();
++    DumpBuffer9 storage(sink,owner);
++    std::ostream output(&storage);
++    usvfs::shared::dumpTree(output,*table.get());
++    output.flush();
++    if (!output.good()) return FALSE;
++    table.occupancy(*capacity,*used);
++    return TRUE;
++  } catch (...) { return FALSE; }
++}
++
+ BOOL WINAPI usvfsCreateVFSDump(LPSTR buffer, size_t *size)
+ {
+   assert(size != nullptr);

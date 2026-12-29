@@ -1,0 +1,11 @@
+/deps/
+/target/
+*.exe
+*.dll
+*.pdb
+*.log
+*.zip
+__pycache__/
+*.ini
+*.fos
+*.nvse
